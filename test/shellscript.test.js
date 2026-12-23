@@ -19,7 +19,7 @@ const mockFs = require('mock-fs');
 
 const { shellScriptWorker } = require('../lib/api');
 const ShellScriptWorker = require("../lib/shell/shellscript");
-const { ClientError } = require('@adobe/asset-compute-commons');
+const { ClientError, SourceUnsupportedError } = require('@adobe/asset-compute-commons');
 
 const testUtil = require('./testutil');
 const fs = require('fs');
@@ -201,6 +201,125 @@ describe("api.js (shell)", () => {
                 eventType: "activation",
             }]);
             testUtil.assertNockDone();
+        });
+
+        describe("onAfterScript", () => {
+
+            it("should await onAfterScript after the script and upload its output", async () => {
+                createScript("worker.sh", `echo -n "from-script" > $rendition`);
+
+                let called = false;
+                const main = shellScriptWorker("worker.sh", {
+                    onAfterScript: async (source, rendition, params) => {
+                        called = true;
+                        assert.strictEqual(fs.readFileSync(rendition.path, "utf8"), "from-script");
+                        assert.strictEqual(params.requestId, "test-request-id");
+                        assert.ok(fs.existsSync(source.path));
+                        fs.writeFileSync(rendition.path, testUtil.RENDITION_CONTENT);
+                    }
+                });
+
+                const result = await main(testUtil.simpleParams());
+
+                assert.ok(called);
+                assert.strictEqual(result.renditionErrors, undefined);
+                testUtil.assertNockDone();
+            });
+
+            it("should fail the rendition with the hook's ClientError reason and not upload", async () => {
+                createScript("worker.sh", `echo -n "${testUtil.RENDITION_CONTENT}" > $rendition`);
+                testUtil.nockIOEvent({
+                    type: "rendition_failed",
+                    errorReason: "SourceUnsupported",
+                    errorMessage: "resign failed"
+                });
+
+                const main = shellScriptWorker("worker.sh", {
+                    onAfterScript: async () => {
+                        throw new SourceUnsupportedError("resign failed");
+                    }
+                });
+
+                const result = await main(testUtil.simpleParams({ noPut: true, noEventsNock: true }));
+
+                assert.strictEqual(result.renditionErrors.length, 1);
+                assert.strictEqual(result.renditionErrors[0].reason, "SourceUnsupported");
+                testUtil.assertNockDone();
+            });
+
+            it("should wrap a non-asset-compute hook error in GenericError", async () => {
+                createScript("worker.sh", `echo -n "${testUtil.RENDITION_CONTENT}" > $rendition`);
+
+                const main = shellScriptWorker("worker.sh", {
+                    onAfterScript: async () => {
+                        throw new Error("boom");
+                    }
+                });
+
+                const result = await main(testUtil.simpleParams({ noPut: true }));
+
+                assert.strictEqual(result.renditionErrors.length, 1);
+                assert.strictEqual(result.renditionErrors[0].name, "GenericError");
+                assert.strictEqual(result.renditionErrors[0].location, "test_action_onAfterScript");
+                assert.strictEqual(result.renditionErrors[0].message, "boom");
+            });
+
+            it("should not call onAfterScript when the script fails", async () => {
+                createScript("worker.sh", `exit 42`);
+
+                let called = false;
+                const main = shellScriptWorker("worker.sh", {
+                    onAfterScript: async () => {
+                        called = true;
+                    }
+                });
+
+                const result = await main(testUtil.simpleParams({ noPut: true }));
+
+                assert.strictEqual(called, false);
+                assert.strictEqual(result.renditionErrors.length, 1);
+                assert.strictEqual(result.renditionErrors[0].name, "GenericError");
+                assert.strictEqual(result.renditionErrors[0].location, "test_action_shellScript");
+            });
+
+            it("should fail only the rendition whose hook throws", async () => {
+                createScript("worker.sh", `echo -n "from-script" > $rendition`);
+                const events = testUtil.mockIOEvents();
+
+                const main = shellScriptWorker("worker.sh", {
+                    onAfterScript: async (source, rendition) => {
+                        if (rendition.index === 0) {
+                            throw new SourceUnsupportedError("resign failed");
+                        }
+                        fs.writeFileSync(rendition.path, testUtil.RENDITION_CONTENT);
+                    }
+                });
+
+                const result = await main(testUtil.paramsWithMultipleRenditions({ noPut1: true, noEventsNock: true }));
+
+                assert.strictEqual(result.renditionErrors.length, 1);
+                const byName = name => events.find(e => e.rendition && e.rendition.name === name);
+                assert.strictEqual(byName("MyRendition1.png").type, "rendition_failed");
+                assert.strictEqual(byName("MyRendition2.txt").type, "rendition_created");
+                assert.strictEqual(byName("MyRendition3.xml").type, "rendition_created");
+                testUtil.assertNockDone();
+            });
+
+            it("should reject a non-function onAfterScript", () => {
+                createScript("worker.sh", `echo -n "${testUtil.RENDITION_CONTENT}" > $rendition`);
+                assert.throws(
+                    () => shellScriptWorker("worker.sh", { onAfterScript: "x" }),
+                    /onAfterScript must be a function/
+                );
+            });
+
+            it("should reject onAfterScript with supportsPipeline", () => {
+                createScript("worker.sh", `echo -n "${testUtil.RENDITION_CONTENT}" > $rendition`);
+                assert.throws(
+                    () => shellScriptWorker("worker.sh", { onAfterScript: async () => {}, supportsPipeline: true }),
+                    /onAfterScript is not supported with supportsPipeline/
+                );
+            });
         });
 
         it("should throw if shell script is missing", async () => {
