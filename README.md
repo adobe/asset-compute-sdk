@@ -101,6 +101,25 @@ const main = shellScriptWorker('custom-worker-name.sh'); // assumes script is in
 await main(params);
 ```
 
+Shellscript worker with a post-script hook
+
+`onAfterScript(source, rendition, params)` is an optional async function that runs once per rendition, after the script completed successfully and before post-processing and upload. It can inspect or modify the file at `rendition.path`, for example to sign it.
+
+- It is not called if the script fails.
+- If it throws, the rendition fails and nothing is uploaded. A `ClientError` (for example `SourceUnsupportedError`) or `GenericError` is reported as is; any other error is reported as a `GenericError`.
+- It is not supported together with `supportsPipeline: true`; `shellScriptWorker()` throws if both are set.
+
+```js
+const { shellScriptWorker } = require('../lib/api');
+
+const main = shellScriptWorker('worker.sh', {
+    onAfterScript: async (source, rendition, params) => {
+        await signFile(rendition.path, params);
+    }
+});
+await main(params);
+```
+
 ### Note on large variables
 If a variable is over 128kb in size (which can happen for some XMP metadata), it cannot be passed as an environment variable to the shell script.  Instead, the variable is written to a file under `./vars` and the path to that file is stored in the environment variable.  An additional environment variable FILE_PARAMS contains the list of all variables that required this substitution (if any).  One easy way to check if a variable has been stored in a file is to check using a pattern match, for example:
 
